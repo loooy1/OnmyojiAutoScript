@@ -62,7 +62,7 @@ class Script:
         self.loop_thread: Thread = None
         # 跨进程排队管理器（仅在 queue_mode=True 时初始化）
         self.instance_guard: InstanceGuard = None
-        self.anti_ban_guard: AntiBanGuard = AntiBanGuard()
+        self.anti_ban_guard: AntiBanGuard = AntiBanGuard(config_name)
 
     @cached_property
     def config(self) -> "Config":
@@ -355,18 +355,20 @@ class Script:
             self.config.task = task
             if self.state_queue:
                 self.state_queue.put({"schedule": self.config.get_schedule_data()})
-            now = datetime.now()
-            antiban_wake = self.anti_ban_guard.wake_time(now, self.config.script.anti_ban)
-            if antiban_wake is not None:
-                task.next_run = max(task.next_run, antiban_wake)
             if not self._try_acquire_queue_token():
                 del_cached_property(self, "config")
                 continue
+            now = datetime.now()
+            policy = self.config.script.anti_ban
+            earliest = self.anti_ban_guard.wake_time(now, policy) or now
+            next_run = self.anti_ban_guard.after_sleep(max(task.next_run, earliest), policy)
+            if next_run > max(task.next_run, now):
+                logger.info(f'防风控作息，{task.command} 延后至 {next_run:%Y-%m-%d %H:%M:%S}')
             # 任务时间到了返回任务名称
-            if task.next_run <= now:
+            if next_run <= now and not self._emulator_down:
                 return task.command
             # 根据策略执行等待逻辑
-            if not self._handle_wait_during_idle(task.next_run):
+            if not self._handle_wait_during_idle(next_run):
                 # 若等待被打断, 则刷新配置
                 del_cached_property(self, "config")
 
@@ -470,6 +472,9 @@ class Script:
         wake_time = next_run - startup_lead if startup_lead > timedelta(0) else next_run
         if wake_time < now:
             wake_time = now
+        policy = self.config.script.anti_ban
+        rest_end = self.anti_ban_guard.wake_time(now, policy) or now
+        wake_time = self.anti_ban_guard.after_sleep(max(wake_time, rest_end), policy)
 
         now = datetime.now()
         if wake_time > now:
@@ -480,6 +485,9 @@ class Script:
         if self._emulator_down:
             logger.info("Wake emulator before next task")
             if not self._try_acquire_queue_token():
+                return False
+            if self.anti_ban_guard.wake_time(datetime.now(), self.config.script.anti_ban):
+                logger.info('已进入休息时段，推迟模拟器启动')
                 return False
             self._wake_emulator_if_needed()
             logger.info("Run Restart immediately after emulator preheat")
@@ -595,6 +603,9 @@ class Script:
         if not self._try_acquire_queue_token():
             return False
 
+        if command == 'Restart' and self.anti_ban_guard.wake_time(datetime.now(), self.config.script.anti_ban):
+            logger.info('当前处于休息时段，暂不执行 Restart')
+            return False
         if self.instance_guard and self.instance_guard.token_lost:
             logger.warning(f'Token lost, stopping emulator and rejoining queue')
             try:
@@ -737,11 +748,7 @@ class Script:
 
             # Get task
             task = self.get_next_task()
-            if self._emulator_down:
-                self.device = Device(self.config)
-                self._emulator_down = False
-            else:
-                _ = self.device
+            _ = self.device
 
             # Before any task, ensure the game client is running. This also covers
             # emulator preheat: start/login the game before the originally scheduled task.
@@ -786,6 +793,10 @@ class Script:
                     logger.warning('Could not confirm emulator shutdown; will still try restart after 60 seconds')
                 self._emulator_down = True
                 time.sleep(60)
+                if self.anti_ban_guard.wake_time(datetime.now(), self.config.script.anti_ban):
+                    logger.info('休息期间推迟故障恢复，等待调度器唤醒模拟器')
+                    self.failure_record[task] = 0
+                    continue
                 try:
                     self._wake_emulator_if_needed()
                 except Exception as e:
