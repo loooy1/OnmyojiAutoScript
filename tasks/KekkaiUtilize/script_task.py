@@ -3,6 +3,7 @@
 # github https://github.com/runhey
 import re
 import time
+from copy import copy
 from cached_property import cached_property
 from datetime import timedelta, datetime
 
@@ -70,6 +71,8 @@ class ScriptTask(GameUi, ReplaceShikigami, KekkaiUtilizeAssets):
     def check_utilize_add(self):
         con = self.config.kekkai_utilize.utilize_config
         self.todo_completion_count = 0
+        pending = False
+        self.utilize_add_count = 0
         while 1:
             self.utilize_add_count += 1
             if self.utilize_add_count >= 5:
@@ -88,8 +91,12 @@ class ScriptTask(GameUi, ReplaceShikigami, KekkaiUtilizeAssets):
 
             if not self.appear(self.I_UTILIZE_ADD):
                 remaining_time = self.O_UTILIZE_RES_TIME.ocr(self.device.image)
-                if not isinstance(remaining_time, timedelta):
-                    logger.warning('Ocr remaining time error')
+                if not isinstance(remaining_time, timedelta) or remaining_time <= timedelta(0):
+                    logger.warning('未读到有效寄养时间，重新检查')
+                    continue
+                if pending:
+                    self.todo_completion_count += 1
+                    logger.info('自己的结界已有寄养倒计时，确认蹭卡成功')
                 logger.info(f'Utilize remaining time: {remaining_time}')
                 # 已经蹭上卡了，设置下次蹭卡时间  # 减少30秒
                 # remaining_time = remaining_time - timedelta(seconds=30)
@@ -104,8 +111,7 @@ class ScriptTask(GameUi, ReplaceShikigami, KekkaiUtilizeAssets):
                 logger.info('Utilize failed, exit')
             # 开始执行寄养
             if self.run_utilize(con.select_friend_list, con.shikigami_class, con.shikigami_order):
-                if getattr(self, '_last_utilize_succeeded', False):
-                    self.todo_completion_count += 1
+                pending = self._placement_attempted
                 # 退出寮结界
                 self.back_guild()
                 # 进入寮结界
@@ -436,7 +442,7 @@ class ScriptTask(GameUi, ReplaceShikigami, KekkaiUtilizeAssets):
         :return:
         """
         logger.hr('Start utilize')
-        self._last_utilize_succeeded = False
+        self._placement_attempted = False
         if self.first_utilize:
             self.swipe(self.S_U_END, interval=3)
             self.first_utilize = False
@@ -453,8 +459,6 @@ class ScriptTask(GameUi, ReplaceShikigami, KekkaiUtilizeAssets):
         if not self._select_optimal_resource_card():
             return False
 
-        # 找到卡,重置次数
-        self.utilize_add_count = 0
         logger.info('开始执行进入结界蹭卡流程')
         self.screenshot()
         # 进入结界
@@ -490,26 +494,50 @@ class ScriptTask(GameUi, ReplaceShikigami, KekkaiUtilizeAssets):
                 continue
         logger.info('Enter friend realm')
 
-        # 判断好友的有两个位置还是一个坑位
-        stop_image = None
-        self.screenshot()
-        if self.appear(self.I_U_ADD_1):  # 右侧第一个有（无论左侧有没有）
-            logger.info('Right side has one')
-            stop_image = self.I_U_ADD_1
-        elif self.appear(self.I_U_ADD_2) and not self.appear(self.I_U_ADD_1):  # 右侧第二个有 但是最左边的没有，这表示只留有一个坑位
-            logger.info('Right side has two')
-            stop_image = self.I_U_ADD_2
-        if not stop_image:
-            # 没有坑位可能是其他人的手速太快了抢占了
-            self.save_image(content='没有坑位了', wait_time=0, push_flag=False, image_type='png')
-            logger.warning('没有坑位可能是其他人的手速太快了抢占了')
+        right, left = copy(self.I_U_ADD_1), copy(self.I_U_ADD_2)
+        right.roi_back = [1120, 30, 145, 120]
+        left.roi_back = [950, 30, 135, 120]
+        slot = self._friend_slot(right, left)
+        if slot is None:
             return True
-        # 切换式神的类型
-        self.switch_shikigami_class(shikigami_class)
-        # 上式神
-        self.set_shikigami(shikigami_order, stop_image)
-        self._last_utilize_succeeded = True
+        self.click(slot)
+        if not self.switch_shikigami_class(shikigami_class, guard_timeout=15):
+            logger.warning('寄养分类切换超时，返回自己的结界')
+            return True
+        # 切换分类期间可能有人抢占右侧，需要按当前画面重新选择。
+        current = self._friend_slot(right, left)
+        if current is None:
+            return True
+        if current is not slot:
+            logger.info('寄养空位发生变化，重新点击空位')
+            self.click(current)
+        self._placement_attempted = self.set_shikigami(
+            shikigami_order, current, friend_left=left)
         return True
+
+    def _friend_slot(self, right, left):
+        deadline = time.monotonic() + 6
+        previous = None
+        while time.monotonic() < deadline:
+            self.screenshot()
+            state = (self.appear(right), self.appear(left))
+            if state != previous:
+                previous = state
+                since = time.monotonic()
+                continue
+            if not any(state) or time.monotonic() - since < 0.8:
+                continue
+            if not self.appear(self.I_RS_RECORDS_SHIKI):
+                continue
+            if state[0]:
+                remaining = self.O_UTILIZE_RES_TIME.ocr(self.device.image)
+                if not isinstance(remaining, timedelta) or remaining <= timedelta(0):
+                    return right
+            if state[1]:
+                logger.info('右侧不可用，选择左侧寄养空位')
+                return left
+        logger.warning('未确认可用寄养位，返回重新检查')
+        return None
 
     def _select_optimal_resource_card(self):
         """整合后的智能选卡主逻辑（无嵌套函数版）"""
